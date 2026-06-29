@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.DS_Store
+
+cache/
+figures/
+
+.vscode/
+
+*.mp4
+*.png
+*.pdf
