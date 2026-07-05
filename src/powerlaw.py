@@ -9,7 +9,7 @@ import pandas as pd
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-
+from scipy.optimize import minimize
 
 EPS = 1e-12
 
@@ -244,6 +244,91 @@ def _fit_powerlaw_tail(x, xmin):
         loglik=float(loglik),
         n_used=int(len(x)),
     )
+
+def discrete_powerlaw_cdf(k, xmin, alpha):
+    k = np.asarray(k, dtype=int)
+    support = np.arange(int(xmin), int(np.max(k)) + 1)
+
+    weights = support.astype(float) ** (-alpha)
+    probs = weights / weights.sum()
+    cdf_vals = np.cumsum(probs)
+
+    out = np.zeros_like(k, dtype=float)
+
+    for i, kk in enumerate(k):
+        if kk < xmin:
+            out[i] = 0.0
+        elif kk >= support[-1]:
+            out[i] = 1.0
+        else:
+            idx = np.searchsorted(support, kk, side="right") - 1
+            out[i] = cdf_vals[idx]
+
+    return out
+
+
+def ks_distance_discrete_powerlaw(x, xmin, alpha):
+    x = np.asarray(x, dtype=int)
+    x = x[np.isfinite(x)]
+    x = np.sort(x[x >= xmin])
+
+    n = len(x)
+    if n == 0:
+        return np.nan
+
+    F_model = discrete_powerlaw_cdf(x, xmin, alpha)
+
+    i = np.arange(1, n + 1, dtype=float)
+
+    D_plus = np.max(i / n - F_model)
+    D_minus = np.max(F_model - (i - 1) / n)
+
+    return float(max(D_plus, D_minus))
+
+
+def choose_discrete_xmin_by_ks(x, n_tail_min=30):
+    x = np.asarray(x, dtype=int)
+    x = x[np.isfinite(x)]
+    x = np.sort(x[x > 0])
+
+    rows = []
+
+    for xmin in np.unique(x):
+        n_tail = np.sum(x >= xmin)
+
+        if n_tail < n_tail_min:
+            continue
+
+        try:
+            res = fit_discrete_powerlaw(x, xmin=int(xmin))
+            ks = ks_distance_discrete_powerlaw(
+                x,
+                xmin=int(xmin),
+                alpha=res.alpha,
+            )
+
+            rows.append({
+                "xmin": int(xmin),
+                "alpha": res.alpha,
+                "ks_D": ks,
+                "aic": res.aic,
+                "bic": res.bic,
+                "loglik": res.loglik,
+                "n_used": res.n_used,
+            })
+
+        except Exception:
+            continue
+
+    df = pd.DataFrame(rows)
+
+    if df.empty:
+        raise ValueError("no valid xmin candidate")
+
+    best = df.sort_values("ks_D").iloc[0]
+
+    return best, df
+
 # =========================================================
 # plotting helpers
 # =========================================================
@@ -882,6 +967,129 @@ def _get_attr_or_key(obj, key, default=np.nan):
         return obj.get(key, default)
     return getattr(obj, key, default)
 
+def bootstrap_gof_discrete_powerlaw(
+    x,
+    xmin,
+    alpha,
+    n_boot=1000,
+    seed=0,
+    n_tail_min=80,
+):
+    rng = np.random.default_rng(seed)
+
+    x = np.asarray(x, dtype=int)
+    x_tail = x[x >= xmin]
+    n_tail = len(x_tail)
+
+    ks_obs = ks_distance_discrete_powerlaw(x_tail, xmin, alpha)
+
+    ks_boot = []
+
+    for _ in range(n_boot):
+        x_sim = sample_discrete_powerlaw(xmin, alpha, n_tail, rng)
+
+        best_boot, _ = choose_discrete_xmin_by_ks(
+            x_sim,
+            n_tail_min=n_tail_min,
+        )
+
+        ks_boot.append(best_boot["ks_D"])
+
+    ks_boot = np.asarray(ks_boot)
+
+    p = np.mean(ks_boot >= ks_obs)
+
+    return {
+        "ks_obs": ks_obs,
+        "p": p,
+        "ks_boot": ks_boot,
+        "n_boot": n_boot,
+        "n_tail": n_tail,
+    }
+
+def sample_discrete_powerlaw(xmin, alpha, n, rng, xmax=100000):
+    """
+    Draw samples from discrete power law p(x) ∝ x^-alpha, x >= xmin.
+    """
+    xs = np.arange(xmin, xmax + 1)
+    pmf = xs.astype(float) ** (-alpha)
+    pmf /= pmf.sum()
+    return rng.choice(xs, size=n, replace=True, p=pmf)
+
+def fit_discrete_exponential(x, xmin):
+    """
+    Fit discrete exponential p(x) ∝ exp(-lambda x), x >= xmin.
+    Uses MLE by scalar minimization.
+    """
+    from scipy.optimize import minimize_scalar
+
+    x = np.asarray(x, dtype=int)
+    x_tail = x[x >= xmin]
+
+    def neg_loglik(lam):
+        if lam <= 0:
+            return np.inf
+        xs = np.arange(xmin, max(x_tail.max() * 10, xmin + 1000))
+        Z = np.sum(np.exp(-lam * xs))
+        return -np.sum(-lam * x_tail - np.log(Z))
+
+    res = minimize_scalar(neg_loglik, bounds=(1e-8, 10.0), method="bounded")
+
+    lam = res.x
+    loglik = -res.fun
+
+    return {
+        "model": "discrete_exponential",
+        "xmin": xmin,
+        "lambda": lam,
+        "loglik": loglik,
+        "n_tail": len(x_tail),
+        "k": 1,
+    }
+
+def compare_discrete_powerlaw_exponential(x, xmin, alpha):
+    x = np.asarray(x, dtype=int)
+    x_tail = x[x >= xmin]
+    n = len(x_tail)
+
+    ll_pl = discrete_powerlaw_loglik(x_tail, xmin, alpha)
+
+    exp_fit = fit_discrete_exponential(x_tail, xmin)
+    ll_exp = exp_fit["loglik"]
+
+    aic_pl = 2 * 1 - 2 * ll_pl
+    aic_exp = 2 * 1 - 2 * ll_exp
+
+    bic_pl = np.log(n) * 1 - 2 * ll_pl
+    bic_exp = np.log(n) * 1 - 2 * ll_exp
+
+    lr = ll_pl - ll_exp
+
+    return {
+        "xmin": xmin,
+        "n_tail": n,
+        "alpha": alpha,
+        "lambda_exp": exp_fit["lambda"],
+        "loglik_powerlaw": ll_pl,
+        "loglik_exponential": ll_exp,
+        "LR_powerlaw_minus_exp": lr,
+        "AIC_powerlaw": aic_pl,
+        "AIC_exponential": aic_exp,
+        "delta_AIC_exp_minus_powerlaw": aic_exp - aic_pl,
+        "BIC_powerlaw": bic_pl,
+        "BIC_exponential": bic_exp,
+        "delta_BIC_exp_minus_powerlaw": bic_exp - bic_pl,
+    }
+
+def discrete_powerlaw_loglik(x, xmin, alpha):
+    x = np.asarray(x, dtype=int)
+    x_tail = x[x >= xmin]
+
+    xs = np.arange(xmin, max(x_tail.max() * 10, xmin + 1000))
+    Z = np.sum(xs.astype(float) ** (-alpha))
+
+    loglik = np.sum(-alpha * np.log(x_tail) - np.log(Z))
+    return loglik
 
 def summarize_comparison(results):
     """
@@ -938,6 +1146,61 @@ def summarize_comparison(results):
         lines.append(f"{model}: ΔAIC = {daic:.6g} ΔBIC = {dbic:.6g}")
 
     return "\n".join(lines)
+
+
+from scipy.special import zeta
+
+
+def fit_discrete_powerlaw(x, xmin):
+    x = np.asarray(x, dtype=int)
+    x = x[np.isfinite(x)]
+    x = x[x >= xmin]
+
+    if len(x) < 2:
+        raise ValueError("too few tail samples")
+
+    def neg_loglik(a):
+        alpha = float(a[0])
+        if alpha <= 1.0:
+            return np.inf
+
+        Z = zeta(alpha, xmin)
+
+        if not np.isfinite(Z) or Z <= 0:
+            return np.inf
+
+        ll = -alpha * np.sum(np.log(x)) - len(x) * np.log(Z)
+        return -ll
+
+    res = minimize(
+        neg_loglik,
+        x0=np.array([2.0]),
+        bounds=[(1.01, 10.0)],
+        method="L-BFGS-B",
+    )
+
+    if not res.success:
+        raise ValueError(res.message)
+
+    alpha = float(res.x[0])
+    loglik = float(-res.fun)
+
+    k = 1
+    aic = 2 * k - 2 * loglik
+    bic = k * np.log(len(x)) - 2 * loglik
+
+    return FitResult(
+        model="discrete_powerlaw",
+        xmin=float(xmin),
+        alpha=alpha,
+        xc=np.nan,
+        p_value=np.nan,
+        ks_D=np.nan,
+        aic=float(aic),
+        bic=float(bic),
+        loglik=float(loglik),
+        n_used=int(len(x)),
+    )
 # =========================================================
 # main
 # =========================================================
